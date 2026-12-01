@@ -41,7 +41,7 @@ checks = [
 
 `exec(..., globals())` 把引擎的函数与变量注入当前命名空间，之后定义 `checks` 即可。
 
-**期望响应码**：`EXPECTED_CODE` 默认 `200`（引擎里定义），规则脚本里写 `EXPECTED_CODE = 201` 即可覆盖。响应码不匹配时引擎直接打印 `⚠️ 响应码不是200: xxx` 并跳过检查，不会解析响应体。
+**期望响应码**：`EXPECTED_CODE` 默认 `200`（引擎里定义），规则脚本里写 `EXPECTED_CODE = 201` 即可覆盖。响应码不匹配时引擎直接打印 `⚠️ 响应码不是201: 实际响应码`（前面的数字就是 `EXPECTED_CODE` 的值）并跳过检查，不会解析响应体。
 
 > ⚠️ **两个回调在不同进程**：`onRequest` 与 `onResponse` 不共享模块级变量，跨阶段取值只能走 `context.shared`（见第五节）。请求体、查询参数都由引擎的 `onRequest` 收集，**规则脚本一般不用再写 `onRequest`**；确实要写（例如想取 URL 路径里的 ID）时，先存一份引擎的实现再覆盖，见第五节 3)。
 
@@ -65,19 +65,22 @@ checks = [
 | `desc` | 规则描述，报错时用来定位是哪条检查 |
 | `kind` | 检查类型，见下表 |
 | `path` | 点分路径，指向嵌套对象或数组；数组元素用下标，如 `vlms.0.x`；写 `"."` 表示当前对象本身（数组套数组时用）；字段名后加 `?` 为松散投影、加 `*` 摊平一层、加 `[字段=值]` 按值配对（见第五节 2.5） |
-| `key` | 仅 `eq` / `exists` / `gt`·`gte`·`lt`·`lte` 的顶层字段写法 |
+| `key` | 顶层字段写法，与 `path` 二选一：`eq` / `exists` / `gt`·`gte`·`lt`·`lte` / `list_field` / `shared_*` 都认 |
 | `fields` | 批量字段名列表，用于 `top_fields` / 批量 `exists` |
 | `value` | `eq` 的期望值；`in_list` / `not_in_list` 的允许值 / 禁止值列表（如 `["operating", "non-operating"]`）；`gt` / `gte` / `lt` / `lte` 的比较基准（常量） |
 | `sub` | `sub_checks` / `for_each` 的子检查列表，可继续嵌套 |
 | `shared_key` | `shared_eq` / `shared_in` / `shared_not_in` / `shared_contains` / `gt`·`gte`·`lt`·`lte`：`context.shared` 里的取值路径（点分，如 `_query.ids`）；数组写字段名会投影成列表；省略时退化为 `path` / `key` |
 | `require_shared` | `shared_eq` / `shared_in` / `shared_not_in` / `shared_contains` / `gt`·`gte`·`lt`·`lte`：`True` 时 `shared` 里没有该字段判 ❌，否则只 ℹ️ 跳过 |
-| `null_ok` | `True` 时放行 `null` / 空串 `""`（含父级为 `null`）；在 `for_each` / `list_field` / `sub_checks` 上还表示「字段整体不存在」也放行（等价于 `optional`）；在 `top_fields` 上表示「空对象 `{}` / 空数组 `[]`」也放行（`null` 本来就不算失败） |
-| `optional` | `True` 时字段整体缺失只提示、不算失败（随类型变化的可选字段）。容器类也认：`top_fields`（可选子对象）、`for_each` / `list_field`（可选数组）、`sub_checks`（可选对象），以及比较类 `eq` / `in_list` / `not_in_list` / `shared_eq` / `gt`·`gte`·`lt`·`lte`——**只放行「东西没有」，值为 `null` 仍按原逻辑判错**。`for_each` / `list_field` / `sub_checks` 上的旧写法 `null_ok` 等价保留 |
+| `null_ok` | `True` 时放行 `null` / 空串 `""`（含父级为 `null`）；在 `for_each` / `list_field` / `sub_checks` 上还表示「字段整体不存在」也放行（等价于 `optional`）；在 `top_fields` 上表示「空对象 `{}` / 空数组 `[]`」也放行（`null` 本来就不算失败）。比较类里 **`in_list` / `not_in_list` / `gt`·`gte`·`lt`·`lte` 认它**（放行值为 `null`）；**`eq` / `shared_eq` 不认**，写了会打 `⚠️` 并计失败 |
+| `optional` | `True` 时字段整体缺失只提示、不算失败（随类型变化的可选字段）。容器类也认：`top_fields`（可选子对象）、`for_each` / `list_field`（可选数组）、`sub_checks`（可选对象），以及比较类 `eq` / `in_list` / `not_in_list` / `shared_eq` / `gt`·`gte`·`lt`·`lte`——**只放行「东西没有」，值为 `null` 仍按原逻辑判错**（要连 `null` 一起放过，除 `eq` / `shared_eq` 外再加 `null_ok`）。`exists` 的单字段写法（`path` / `key`）与批量写法（`fields`）行为一致。`for_each` / `list_field` / `sub_checks` 上的旧写法 `null_ok` 等价保留 |
 | `loose` | `shared_eq` / `shared_in` / `shared_not_in` / `shared_contains` / `in_list` / `not_in_list`：`True` 时放宽「数字 ↔ 数字字符串」（`'3000'` 与 `3000` 相等），其余类型仍严格；**两边都是数组时逐项放宽**（`[103]` 与 `['103']` 相等，长度、顺序仍须一致）；不写即严格相等 |
 | `label` | 仅 `for_each`：输出里每条带上该字段的值（`"label": "id"` → `[2] id=206`），纯显示用、不影响判定；取不到或值不是标量时退回纯下标 |
-| `when` | **任意 kind 都能加**：条件不成立就整条跳过（ℹ️，不计失败），一份清单覆盖多种请求参数。写法见「3.6 条件检查」 |
+| `when` | **任意 kind 都能加**：条件不成立就整条跳过（ℹ️，不计失败），一份清单覆盖多种请求参数。写法见「3.5 条件检查」 |
 
-> 每个 `kind` 只认自己的键。写了它不支持的键（例如给 `exists` 塞 `sub`）不会报错，但那个键**不生效**，引擎会打一行 `⚠️ kind=exists 不支持 ['sub']，这些键被忽略`——看到这个提示说明这条多半没在检查你以为的内容。
+> 每个 `kind` 只认自己的键。写了它不支持的键（例如给 `exists` 塞 `sub`）不会中断整轮检查，但那个键**不生效**，引擎会打一行 `⚠️ kind=exists 不支持 ['sub']，这些键被忽略（配置有误，计失败）`——**这条计 1 个失败**，因为它多半没在检查你以为的内容。
+>
+> **清单写错会计失败，不会得到「失败项: 0」。** 下面这些一律打 `⚠️` 并计 1 个失败：`kind` 不认识、缺必填键（`top_fields` 的 `fields`、`in_list` 的 `value` 不是列表或是空列表、`for_each` 的 `sub`、`list_field` 的 `field` / `path`、`shared_*` 的 `shared_key` / `path` / `key` 一个都没写、比较类缺 `value`）、塞了不支持的键、比较类同时写 `value` 和 `shared_key`、`when` 写错或条件取不到。
+> 汇总行只有失败项为 0 才打 `✅`，否则是 `❌ Response检查完成！…`；行尾带引擎版本 `（引擎 v2026.12.01）`，贴日志时能直接看出跑的是哪一版。
 
 ### `kind` 一览
 
@@ -247,7 +250,7 @@ checks = [
   要么服务端吐了异常值；把它塞进列表只是把红灯糊成绿灯。确属中间态/兜底值，再改文档、再补列表。
 - `path` 投影成数组时（如 `event_types.polygon_type`）要求**每个元素都在**集合里，失败会列出具体哪几项；
 - 字段不存在、值为 `null` 都判 ❌，加 `"null_ok": True` 放行（`{}` / `[]` 这类空值见上节规则）；
-- `value` 写成空列表 `[]` 或不是列表 → 打 `⚠️` 跳过，不会静默"全部通过"；
+- `value` 写成空列表 `[]` 或不是列表 → 打 `⚠️` 并**计失败**，不会静默"全部通过"；
 - 只要一个值就用 `eq`；要排除某几个值用下面的 `not_in_list`（黑名单）。
 
 **3.3 黑名单 → `not_in_list`**（`in_list` 的反面：命中禁值即失败，用于「不能是 X」）
@@ -263,11 +266,11 @@ checks = [
 ```
 
 - 判定、`loose`、`null_ok`、数组逐项、`path` 投影规则与 `in_list` 完全对称，只是方向相反；
-- `value` 写空列表 → **ℹ️ 视为通过**（没有禁止值，等于没限制）；`value` 不是列表 → `⚠️` 跳过；
+- `value` 写空列表 → **ℹ️ 视为通过**（没有禁止值，等于没限制）；`value` 不是列表 → `⚠️` **计失败**；
 - 白名单优先：**能列出「允许哪些」就别写黑名单**——黑名单只挡住你想到的那几个值，服务端新加一个状态照样通过；
   只有确实只能枚举少数坏值时（`deleted` / `archived`）再用它。
 
-**3.5 大小比较 → `gt` / `gte` / `lt` / `lte`**（`>` / `>=` / `<` / `<=`，写法和 `eq` 一样）
+**3.4 大小比较 → `gt` / `gte` / `lt` / `lte`**（`>` / `>=` / `<` / `<=`，写法和 `eq` 一样）
 
 ```python
 {"desc": "confidence_score >= 0.4", "kind": "gte", "path": "confidence_score", "value": 0.4},
@@ -303,7 +306,7 @@ checks = [
 - 区间用两条（`gte` + `lte`），引擎没有 `between`；
 - 字段缺失判 ❌，值为 `null` 也判 ❌，两种情况都可以加 `"null_ok": True` 放行。
 
-**3.6 条件检查 → `when`**（任意 kind 都能加；条件不成立就整条跳过，ℹ️ 不计失败）
+**3.5 条件检查 → `when`**（任意 kind 都能加；条件不成立就整条跳过，ℹ️ 不计失败）
 
 同一个接口常被不同参数访问（`?event_type_ids=103` 与 `?event_type_ids=other`），要求各不相同。
 `when` 让一条检查只在特定条件下生效，一份清单就能覆盖多种参数组合：
@@ -336,8 +339,8 @@ checks = [
 | 用响应字段 | `{"path": "status", "eq": "failed"}` | 响应里该字段等于常量 |
 
 - 多个判断写在一起是**且**关系，全部成立才执行；加 `"loose": True` 同样放宽「数字 ↔ 数字字符串」。
-- 条件**取不到**（`shared` 没写入、字段不存在）打 `⚠️ … 本条跳过（没在检查）`，不会判断成 ❌——
-  免得 `onRequest` 没生效时一片假红。
+- 条件**取不到**（`shared` 没写入、字段不存在）或 `when` 写错时打 `⚠️ … 本条跳过（没在检查，计失败）`，
+  本条**计 1 个失败**——这条没真正检查，不能算通过；想让它在这类请求上不生效，把条件写成能取到值的形式。
 - `when` 放在 `for_each` / `sub_checks` 上时按元素逐个判断（外层元素也能用 `${..字段}`）。
 - 断言「数组为空」直接用 `eq` + `"value": []`，不需要额外的 kind。
 
@@ -399,9 +402,18 @@ checks = [
 },
 ```
 
-**6. `list_field`**（当前规则未用到）
+**6. 轻量版逐项 → `list_field`**（只要求数组每项都含某字段，不展开其他检查）
 
-数组里每个元素都必须含某字段；数组为 `null` 或父级为 `null` 视为正常。具体键名以 `reqable_check_core.py` 的实现为准。
+```python
+{"desc": "event_types 每项都要有 id", "kind": "list_field", "path": "event_types", "field": "id"},
+```
+
+`for_each` + 一条 `top_fields` 能做到的它都能做到，只是写起来短；每项还要查别的就换回 `for_each`。
+
+- `field` 写**单个**字段名（不是 `fields`），`path`（或 `key`）指向数组；
+- 数组为 `null` 或父级为 `null` 视为正常；数组为 `[]` 直接通过；
+- 数组字段**整体不存在**默认 ❌，加 `"optional": True` 放行（旧写法 `null_ok` 等价）；
+- 元素不是对象、或没有该字段，逐项打 ❌ 并计失败。
 
 **7. 与请求参数比对 → `shared_eq` / `shared_in` / `shared_not_in` / `shared_contains`**（详见第五节）
 
@@ -437,8 +449,10 @@ checks = [
 | `exists` 字段值为 `0` / `false` / `[]` | 正常，不算空值 |
 | `for_each` / `list_field` 的数组字段**整体不存在** | 默认 ❌，`optional: True`（旧写法 `null_ok: True`）放行 |
 | `optional: True` 的字段整体缺失 | 只提示，不算失败 |
+| `exists` 的字段**整体不存在** | 默认 ❌，`optional: True` 放行（单字段写法与批量写法一致） |
+| 清单本身写错（`kind` 不认识 / 缺必填键 / 塞了不支持的键 / `when` 取不到） | `⚠️` 并**计失败**，汇总行打 ❌ |
 
-一句话：`null_ok` 管「值是 null / 空串（对象则为 `{}`）」，`optional` 管「东西压根没有」；容器类（对象 / 数组）两者都认，比较类只认 `optional`。
+一句话：`null_ok` 管「值是 null / 空串（对象则为 `{}`）」，`optional` 管「东西压根没有」；容器类（对象 / 数组）两者都认；比较类里 `in_list` / `not_in_list` / `gt`·`gte`·`lt`·`lte` 两者都认，`eq` / `shared_eq` **只认 `optional`**（写 `null_ok` 会打 `⚠️` 计失败）。
 
 ### 整体级检查：`META_CHECKS`（分页 `page` / `size` / `total`）
 
@@ -465,8 +479,10 @@ META_CHECKS = [
 ✅ page 从 1 开始: 实际 1 / 期望 1
 ❌ size 为 5: 实际 10 / 期望 5
 
-✅ Response成功！响应码预期是200: 实际结果200，CheckList检查完成，失败项: 1
+❌ Response检查完成！响应码预期是200: 实际结果200，CheckList检查完成，失败项: 1（引擎 v2026.12.01）
 ```
+
+汇总行的 `✅` / `❌` 跟着失败项走：为 0 才是 `✅ Response成功！`，否则是 `❌ Response检查完成！`。没有 `❌` 检查行却打了 ❌，就去找行首是 `⚠️` 的那几条——清单写错也计失败。
 
 三条注意事项：
 
@@ -490,7 +506,7 @@ Reqable 的 `onRequest` 与 `onResponse` **在两个进程里执行**，模块�
 | --- | --- | --- |
 | 请求体顶层字段 | JSON body 的每个字段平铺到 `shared` 根上 | body `{"event_type_id": 116}` → `shared["event_type_id"]` |
 | `_body` | 原始请求体结构（body 是数组、或要取嵌套字段时用） | `_body.data.object_key` |
-| `_query` | 查询参数：单值→标量、重复 key→列表、纯数字转 `int`，**URL 解码** | `?ids=1&ids=2` → `{"ids": [1, 2]}` |
+| `_query` | 查询参数：单值→标量、重复 key→列表；整数（含负数）转 `int`、小数转 `float`，**URL 解码**。前导 0 的（`007`）可能是编号，保持字符串 | `?ids=1&ids=2` → `{"ids": [1, 2]}`；`?longitude=-122.5` → `-122.5` |
 | `_query_all` | 查询参数：一律列表、字符串（不转 `int`），同样 URL 解码 | `{"ids": ["1", "2"]}` |
 | 路径末两段 | 末段是 ID 时，倒数第二段当键、末段当值（详见 3)） | `/v2/events/record/xxxxxx` → `{"record": xxxxxx}` |
 
@@ -535,7 +551,7 @@ shared = {"_query": {"event_record_status": "False Alarm"}, "_query_all": {"even
 - `shared_not_in`：响应值 **不属于** shared 里的列表（**排除名单**，`shared_in` 的反面）；响应值是数组时，要求**每个元素都不命中**，命中一个就判 ❌ 并列出命中项；shared 是空列表 `[]` 时没有可排除的值，打 ℹ️ 视为通过并说明原因
 - `shared_contains`：响应数组 **包含** shared 里的每个值（**响应 ⊇ 请求**，允许服务端多给）；创建类接口必用——服务端会补默认项（如默认 event_types），此时 `shared_in`（每项都属于请求）必然失败；缺少哪几个会直接列出来；shared 是空列表时打 ℹ️ 视为通过
 - 这三条与 `shared_eq` 一样认 `"loose": True`：`_query_all` 里的值全是字符串，响应是数字时（`103` vs `'103'`）不加 loose 判不过
-- 同一接口被不同参数访问时，用 `when` 让检查只在对应参数下生效（见「3.6 条件检查」）
+- 同一接口被不同参数访问时，用 `when` 让检查只在对应参数下生效（见「3.5 条件检查」）
 
 ```python
 # 请求体回显（顶层字段已平铺，可省略 shared_key）
@@ -615,7 +631,7 @@ shared = {"_query": {"event_record_status": "False Alarm"}, "_query_all": {"even
 ℹ️ 请求的 vlm_flow_id 都出现在响应中: shared _body.events.vlm_flow_id? 是空列表，没有要求包含的值（视为通过）
 ```
 
-> **类型要一致**：两者都是严格相等。`_query` 已把纯数字转成 `int`，响应是数字就能直接比；响应侧是字符串时改用 `_query_all`（保留字符串类型，不转 `int`，但同样做了 URL 解码）。
+> **类型要一致**：两者都是严格相等。`_query` 已把整数（含负数）和小数转成数字，响应是数字就能直接比，所以 `gte` / `lte` 拿 `_query.longitude` 当基准对西经、南纬的负数也成立；响应侧是字符串时改用 `_query_all`（保留字符串类型，不转数字，但同样做了 URL 解码）。
 >
 > **常见误配**：把 `shared_key` 写成 `"shared"`。它填的是 `shared` 这个 dict 里的键名（如 `event_type_id`、`_query.ids`），不是 `shared` 本身。
 >
@@ -625,9 +641,9 @@ shared = {"_query": {"event_record_status": "False Alarm"}, "_query_all": {"even
 >
 > **字段不统一的数组用松散投影**：字段名后加 `?`（如 `_body.events.id?`），只保留有该字段的元素，缺字段的直接跳过；一个元素都没有该字段时返回空列表 `[]`（仍算取到），配合 `shared_contains` 打 ℹ️ 说明「没有要求包含的值」，不会误报。典型场景：请求 `events` 里有的写 `id`、有的写 `vlm_flow_id`——严格投影会整体取不到，`id` 侧那批会被漏检。
 >
-> **数组套数组**（`events[].zones[]`）用 `*` 摊平、`[字段=值]` 配对、`${字段}` 占位，详见本节 2.5。
+> **嵌套数组**（`events[].zones[]`，对象里套数组；`detected_objects` 那种 `[[...], [...]]` 才叫数组套数组，见第四节 5）用 `*` 摊平、`[字段=值]` 配对、`${字段}` 占位，详见本节 2.5。
 
-### 2.5) 数组套数组：`*` 摊平、`[字段=值]` 配对、`${字段}` 占位
+### 2.5) 嵌套数组（`events[].zones[]`）：`*` 摊平、`[字段=值]` 配对、`${字段}` 占位
 
 `events[]` 里每个 event 还带 `zones[]` 时，路径要多走一层。三件小工具：
 
@@ -674,7 +690,7 @@ shared = {"_query": {"event_record_status": "False Alarm"}, "_query_all": {"even
 
 读法：`[2] id=206` 说明外层配上了 → `zone id` ✅ 说明 zone 也是同一个 → `coordinates` ❌ 说明**坐标没按请求保存**。`[0] [1] [4] [5] [6]` 全是 ℹ️，因为请求里没有这些 event（服务端默认项），不误报。
 
-四个要点：
+五个要点：
 
 - **配对不到默认只 ℹ️ 跳过**（不判 ❌），因为服务端会返回请求里没有的默认 event_types；想让缺失变成失败，加 `"require_shared": True`。
 - **`[k=v]` 取第一条命中**：同一个 id 在数组里重复时只校验第一条，重复数据请先用 L1 的 `shared_contains` 兜住数量。
@@ -732,32 +748,58 @@ def onRequest(context, request):
 
 ---
 
-## 六、当前规则覆盖的字段树
+## 六、示例清单 `checklist.py` 覆盖的字段树
+
+`checklist.py` 是一份**范例清单**：按「事件记录详情」接口写，16 种 kind 各留一到几条写法。它覆盖的字段如下（对账项里混有列表过滤 / 创建接口的示例，见各段注释）：
 
 ```
-每条结果（顶层必需字段 12 项）
-├─ camera（单对象，sub_checks 整组）→ id name source_url fps resolution_height
-│                             resolution_width model_name coordinates address
-│  ├─ coordinates           → latitude longitude
-│  └─ source_url            → 非 null 断言
-├─ location（单对象）       → id name timezone organization_id coordinates
-│  └─ coordinates           → latitude longitude
-├─ cluster（单对象）        → id name address
-├─ scheduler（单对象）      → type scheduled_times
-├─ event_types（数组，逐项） → id name is_detecting scheduled_times
-│  ├─ 可选字段（exists + null_ok + optional）
-│  │    frequency detecting_duration detecting_threshold interval zones
-│  └─ zones（数组套数组，两层 for_each）
+每条记录（顶层必需字段 19 项）
+├─ event_record_id task_id event_type_id event_name event_description
+│  event_record_status timestamp updated_timestamp video_time image_url
+│  image_urls video_url location_id camera_id video_id timezone
+├─ vlms coordinates note
+├─ model_settings（可选子对象，top_fields + optional + null_ok）→ id name version
+├─ camera（单对象，sub_checks 整组）
+│  ├─ 必需字段 → id name source_url model_name coordinates
+│  ├─ 可选字段（exists + null_ok + optional）→ fps resolution_height resolution_width address
+│  ├─ coordinates → latitude longitude
+│  └─ source_url → 非 null 断言
+├─ object_detection（单对象，sub_checks → for_each）
+│  ├─ 必需字段 → event_type_id event_type_name event_type_description detectors
+│  └─ detectors（数组，逐项，label=model_repository_id）
+│       └─ 每项 → model_repository_id model_repository_name targets（非 null）
+├─ vlms（数组，逐项，label=vlm_template_id）
+│  ├─ 必需字段 → vlm_template_id vlm_template_name model_name model_version
+│  └─ results（数组，逐项）→ 每项 key val
+├─ detected_objects（数组套数组 [[...], [...]]，两层 for_each，内层 path="."）
+│  └─ 每个框 → object_id object_name coordinates confidence_score warning
+│       ├─ object_name 不能是 "" / "unknown"（not_in_list）
+│       └─ confidence_score >= 0 且 <= 1（gte / lte）
+├─ event_types（数组，逐项，label=id）
+│  ├─ 必需字段 → id name is_detecting scheduled_times
+│  ├─ 可选字段（exists + null_ok + optional）→ frequency detecting_duration detecting_threshold interval zones
+│  ├─ detecting_duration > 0（gt，optional）
+│  ├─ detecting_threshold >= 0 且 <= 1（gte / lte，optional）
+│  └─ zones（嵌套数组，两层 for_each，null_ok）
 │       └─ 每项 → id name polygon_type geometry
-│            ├─ geometry.type        （exists，允许 null）
-│            └─ geometry.coordinates（exists）
-├─ snapshot
-├─ object_size_filter        → 非 null 断言
-└─ confidence_threshold     → 非 null 断言
+│            └─ geometry → type coordinates
+└─ event_types 每项都要有 id（list_field，for_each 的轻量版写法）
 
-另有：
-  camera.source_url                 → 非 null 断言（在 sub_checks 内）
-  location.timezone == Asia/Taipei  → eq 固定值断言
+取值：
+  timezone == "Asia/Taipei"                      → eq 固定值
+  event_record_status ∈ [Confirmed, Unconfirmed] → in_list 枚举
+  event_record_id > 0                            → gt 常量
+
+对账（与请求比）：
+  event_record_id == URL 末段 record             → shared_eq + require_shared
+  timestamp ∈ [_query.start_time, _query.end_time)         → gte / lt + shared_key
+  coordinates.latitude ∈ [_query.start_latitude, _query.end_latitude]
+  event_type_id ∈ _query_all.event_type_ids      → shared_in + loose + when（数字过滤时）
+  event_type_id ∉ _query.exclude_event_type_ids  → shared_not_in（没带参数则 ℹ️）
+  event_types.id ⊇ _query_all.event_type_ids     → shared_contains + loose + when（数字过滤时）
+  event_types == []                              → eq + when（other 过滤时）
+  422 的 detail[]                                 → for_each + optional（200 响应里没有，整条 ℹ️）
+  请求的 event → zones → coordinates 三层对账     → shared_contains / for_each / shared_eq + ${} 占位
 ```
 
 ## 七、新增一条检查
@@ -797,17 +839,17 @@ def onRequest(context, request):
 ## 八、常见坑
 
 1. **CORE 路径**：绝对路径 + `expanduser("~")`，别用裸相对路径。
-2. **单个对象不能用 `for_each`**：`camera` / `location` / `cluster` / `scheduler` 都是对象，用 `sub_checks`（字段多、对象可空时）或 `top_fields` + `path`（字段少时）；`for_each` 的 `path` 必须指向数组，否则会报错。
-3. **数组套数组要两层 `for_each`**：`event_types` → `zones`；可选数组记得加 `null_ok: True`。
+2. **单个对象不能用 `for_each`**：`camera` / `object_detection` / `model_settings` 都是对象，用 `sub_checks`（字段多、对象可空时）或 `top_fields` + `path`（字段少时）；`for_each` 的 `path` 必须指向数组，否则会报错。
+3. **两种「套」别混**：对象数组里再套数组（`event_types` → `zones`）是**嵌套数组**，写两层 `for_each`、可选的内层加 `optional: True`；真正的**数组套数组**（`detected_objects` 是 `[[...], [...]]`，元素本身是数组）内层要写 `"path": "."` 指回当前元素。
 4. **path 数组下标**：点分 + 数字下标，如 `vlms.0.x`。
-5. **`null_ok` vs `optional`**：前者放行 null / 空串值，后者放行「东西整体没有」。容器类（`top_fields` / `sub_checks` / `for_each` / `list_field`）两者都认，比较类（`eq` / `in_list` / `not_in_list` / `shared_eq` / `gt`·`gte`·`lt`·`lte`）只认 `optional`——写 `optional` 不会顺带放过 `null`。
+5. **`null_ok` vs `optional`**：前者放行 null / 空串值，后者放行「东西整体没有」。容器类（`top_fields` / `sub_checks` / `for_each` / `list_field`）两者都认；比较类里 `in_list` / `not_in_list` / `gt`·`gte`·`lt`·`lte` 两者都认，`eq` / `shared_eq` **只认 `optional`**（写 `null_ok` 会打 `⚠️` 计失败）——写 `optional` 不会顺带放过 `null`。
 6. **`EXPECTED_CODE` 默认 200**：其它状态码（201 / 204 / 4xx）要在规则脚本里显式覆盖。
 7. **类型严格相等**：`eq` / `in_list` / `not_in_list` / `shared_eq` 都是 `==` 比较，`True` 与 `"True"`、`103` 与 `"103"`、`[]` 与 `"[]"` 都不相等。期望值写成 Python 字面量，别加引号。`_query_all` 里的值**全是字符串**，跟数字比要么加 `loose`，要么取单个下标再配 `loose`。
 8. **规则脚本里写 `onRequest` 会覆盖引擎的**：引擎注入的 `onRequest` 不再生效，请求体 / 查询参数的收集要自己补。推荐先 `_engine_onRequest = onRequest` 存一份再调用（见第五节 3)。
 9. **204 没有响应体**：`EXPECTED_CODE = 204` 会因 `JSON 解析失败` 提前返回，成功场景别和 200 的清单共用一份。
 10. **数组元素不是对象时别用 `for_each`**：同一个 `event_types`，详情接口返回对象数组，列表接口可能只返回 ID 数组（`[168, 169]`）。对 ID 数组跑 `for_each`，每个元素都会报「数组元素是 int，不是对象」。先确认响应结构，ID 数组只需 `exists` 或 `top_fields`。
-11. **配置写错不会中断整轮检查**：每条检查单独兜底，`list_field` 漏 `field`、`top_fields` 漏 `fields` 会打 `⚠️ ... 跳过`，其它异常打 `❌ ... 检查执行异常`，后面的检查照常执行。
-12. **写错键名不会报错、只会「永远通过」**：`exists` 里写 `sub`、`shared_in` 写成 `shared` 之类的键，引擎不认就直接忽略。现在会打 `⚠️ kind=xxx 不支持 [...]`，看到就改；`shared_in` / `shared_eq` 取不到路径时也会明确打 `❌ ... 取不到 xxx（字段不存在或路径写错）`，不再静默通过。
+11. **配置写错不会中断整轮检查，但会计失败**：每条检查单独兜底，`list_field` 漏 `field`、`top_fields` 漏 `fields`、`kind` 拼错、`when` 条件取不到，都会打 `⚠️ ...（配置有误，计失败）`，其它异常打 `❌ ... 检查执行异常`；后面的检查照常执行，汇总行的失败项会包含这些。
+12. **写错键名不会报错，但不再「永远通过」**：`exists` 里写 `sub`、`shared_in` 写成 `shared` 之类的键，引擎不认就忽略，并打 `⚠️ kind=xxx 不支持 [...]（配置有误，计失败）`——这条计 1 个失败；`shared_in` / `shared_eq` 取不到路径时也会明确打 `❌ ... 取不到 xxx（字段不存在或路径写错）`。
 13. **`META_CHECKS` 里写 `results.0.x` 取不到**：它拿到的是整个 `data`（信封），分页时 `results` 是数组，逐条字段仍然只能用 `checks`；`META_CHECKS` 只管 `page` / `size` / `total` 这类整体字段。
 
 ### 顺带：Pydantic 422 报文的坑
@@ -826,9 +868,10 @@ def onRequest(context, request):
 - **Q：报「公共引擎不存在」？** 检查 `~/Documents/reqable/reqable_check_core.py` 是否在位、`~` 是否正确展开。
 - **Q：字段明明有值却判失败？** 看是不是 `exists` 默认严格（null / 空串也失败）、`for_each` 指到了对象而非数组，或 `eq` 的期望值类型写错（字符串 vs 数字）。`top_fields` 报缺失时看行尾的「实际有」列表——键名对不上就是 `path` 指错了对象（复制别的检查忘改）。
 - **Q：`shared_eq` 一直显示「跳过」？** 先看 `onRequest` 打印的 `shared = {...}` 里有没有那个键；注意 `shared_key` 填的是键名，不是 `shared`。
-- **Q：写了 `shared_key` 但没在比对？** 看是不是 kind 写成了 `exists` / `top_fields` 这类不认 `shared_key` 的——行首会有 `⚠️ kind=exists 不支持 ['shared_key']`。要比对就用 `shared_eq` / `shared_in` / `shared_not_in` / `shared_contains`。顺带一提：`exists` 默认把 `[]` 当空值判 ❌，`event_types: []` 这种会红。
+- **Q：写了 `shared_key` 但没在比对？** 看是不是 kind 写成了 `exists` / `top_fields` 这类不认 `shared_key` 的——行首会有 `⚠️ kind=exists 不支持 ['shared_key']`。要比对就用 `shared_eq` / `shared_in` / `shared_not_in` / `shared_contains`。顺带一提：`exists` 只把 `null` / `""` 当空值，`event_types: []` 不会红（`[]` / `{}` / `0` / `false` 都算有值，见第四节 4）。
 - **Q：`shared` 里没有 URL 里的那个 ID？** 引擎只收「末两段、且末段像 ID（纯数字 / UUID）」，键名是**倒数第二段原样**——`/v2/events/record/xxxxxx` 是 `record`，不是 `id`；`/apiserver/v2/events/vlm-relationship/206` 是 `vlm-relationship`（连字符保留，不转下划线）；段名里带数字（`face-detection2`）或末段不像 ID 就不会收；`/record/{id}/objects` 这种 ID 在中间的要自己补（第五节 3）。
-- **Q：URL 明明带了参数，`shared` 还是 `{}`？** 多半是 Reqable 里挂的引擎还是旧版（旧版 `onRequest` 只收请求体，GET 就是空）；换成当前 `reqable_check_core.py` 后 `?ids=1&ids=2` 会出现 `_query`。
+- **Q：URL 明明带了参数，`shared` 还是 `{}`？** 多半是 Reqable 里挂的引擎还是旧版（旧版 `onRequest` 只收请求体，GET 就是空）；换成当前 `reqable_check_core.py` 后 `?ids=1&ids=2` 会出现 `_query`。先看汇总行行尾的 `（引擎 v…）`，对不上就是挂的版本不对。
+- **Q：汇总行打了 ❌，却找不到 ❌ 的检查行？** 找行首是 `⚠️` 的那几条——清单写错（`kind` 拼错、缺必填键、塞了不支持的键、`when` 条件取不到）现在都计失败，提示里会写明是哪一种。
 - **Q：`sub_checks` 整组显示「跳过」？** 说明那个对象是 `null`，按设计视为正常。若它本该存在，另加一条 `{"desc": "camera 必须存在", "kind": "exists", "path": "camera"}` 断言非 null。
 - **Q：`page` / `size` / `total` 写进 `checks` 一直取不到？** 它们不在单条记录上，属整体级，挪到 `META_CHECKS`（见第四节末）。`checks` 对每条 record 各跑一遍，信封字段本来就不在那儿。
 - **Q：想临时跳过某条规则？** 直接从 `checks` 里删掉或注释那一项；整体级的同理，从 `META_CHECKS` 里去掉。

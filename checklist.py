@@ -16,7 +16,7 @@
 #                命中任一项 → ✅；不在集合 → ❌ 并打印实际值与允许集合；严格相等（大小写、类型都不猜）
 #                path 取到数组时要求【每个元素都在】集合里；加 "loose": True 放宽「数字 ↔ 数字字符串」
 #                字段不存在 / 值为 null 默认 ❌；"optional": True 放行缺失，"null_ok": True 放行 null
-#                value 写成空列表 / 不是列表 → 打 ⚠️ 跳过（没有可接受值，不能静默通过）
+#                value 写成空列表 / 不是列表 → 打 ⚠️ 并计失败（没有可接受值，不能静默通过）
 #   not_in_list : 字段值【不属于】自己定义的禁止集合（黑名单，in_list 的反面）
 #                {"desc","kind","path","value":["deleted","archived"]}
 #                命中禁值 → ❌ 并打印命中项；不在集合 → ✅；严格相等，加 "loose": True 同样放宽
@@ -32,6 +32,7 @@
 #   exists     : 字段是否存在；默认 null 和 ""(空串) 都算错，加 "null_ok": True 放行 null/""(含父级为 null)
 #                ★支持批量: {"desc","kind","fields":[...],"null_ok":True,"optional":True}
 #                fields 一次查多个顶层字段；null_ok 放行 null；optional 允许字段整体缺失(只提示不失败)
+#                单字段写法({"path"/"key"})也认 "optional"：字段整体缺失只打 ℹ️；值为 null 照旧算错
 #   list_field : 数组里每个元素都必须含某字段；数组为 null 或父级为 null 视为正常
 #                加 "optional": True 时该数组字段【整体不存在】也放行(可选数组，等价旧写法 null_ok)
 #   shared_eq  : 与 onRequest 写入的 context.shared 比对（如 object_key 是否被改写成 env 值）
@@ -84,14 +85,17 @@
 #                (如 _body.events[id=103].zones → 请求里 id=103 那条的 zones；找不到即取不到)
 #                shared_key 里可写 ${字段}（当前元素）或 ${..字段}（往上一层），用于嵌套配对
 #                (如 "_body.events[id=${..id}|vlm_flow_id=${..id}].zones[id=${id}].coordinates")
-#                写了不属于该 kind 的键(如 exists 里塞 sub)会打 ⚠️，这些键不生效
+#                写了不属于该 kind 的键(如 exists 里塞 sub)会打 ⚠️ 并计失败，这些键不生效
 #   条件跳过   : 任意 kind 都能加 "when"，条件不成立就整条跳过（ℹ️，不计失败）
 #                {"shared_key": "_query_all.event_type_ids.0", "eq": "other"}   请求侧取值 == 常量
 #                {"shared_key": "_query_all.event_type_ids.0", "numeric": True} 取值是数字
 #                {"shared_key": "_body.ids", "in": ["a", "b"]}                  取值（或数组每项）在集合内
 #                {"path": "status", "eq": "failed"}                             也可用响应字段做条件
 #                可组合，全部成立才算成立；加 "loose": True 同样放宽「数字 ↔ 数字字符串」
-#                取不到条件（shared 没写入等）打 ⚠️ 并跳过，不会误判成 ❌
+#                条件写错 / 取不到条件(shared 没写入等)打 ⚠️ 跳过并计失败(这条没在检查，不能算通过)
+#   配置有误   : kind 不认识、缺必填键(fields/value/sub/field)、塞了不支持的键、when 条件取不到
+#                → 打 ⚠️ 并计失败，汇总里能看出「失败项」不为 0
+#   汇总行     : 失败项为 0 才打 ✅，否则打 ❌；末尾带引擎版本(引擎 v2026.12.01)，贴日志时能看出跑的是哪一版
 # ==============================================================
 
 from reqable import *
@@ -182,6 +186,7 @@ checks = [
         {"desc": "object_name 不能是占位值", "kind": "not_in_list", "path": "object_name",
           "value": ["", "unknown"]
         },
+        {"desc": "信心得分 >= 0", "kind": "gte", "path": "confidence_score", "value": 0},
         {"desc": "信心得分 <= 1", "kind": "lte", "path": "confidence_score", "value": 1}]
       }]
     },
@@ -208,7 +213,7 @@ checks = [
       }]
     },
 
-    # 轻量版：只要求每项都有该字段，不展开其他检查（和上面的 for_each 二选一即可）
+    # 轻量版：只要求每项都有该字段，不展开其他检查。范例里两种写法都保留；实际使用时与上面的 for_each 二选一
     {"desc": "event_types 每项都要有 id", "kind": "list_field", "path": "event_types", "field": "id"},
 
     # ---------- 4. 取值 ----------
