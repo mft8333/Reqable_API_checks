@@ -32,6 +32,7 @@
 #   exists     : 字段是否存在；默认 null 和 ""(空串) 都算错，加 "null_ok": True 放行 null/""(含父级为 null)
 #                ★支持批量: {"desc","kind","fields":[...],"null_ok":True,"optional":True}
 #                fields 一次查多个顶层字段；null_ok 放行 null；optional 允许字段整体缺失(只提示不失败)
+#                单字段写法({"path"/"key"})也认 "optional"：字段整体缺失只打 ℹ️；值为 null 照旧算错
 #   list_field : 数组里每个元素都必须含某字段；数组为 null 或父级为 null 视为正常
 #                加 "optional": True 时该数组字段【整体不存在】也放行(可选数组，等价旧写法 null_ok)
 #   shared_eq  : 与 onRequest 写入的 context.shared 比对（如 object_key 是否被改写成 env 值）
@@ -84,14 +85,17 @@
 #                (如 _body.events[id=103].zones → 请求里 id=103 那条的 zones；找不到即取不到)
 #                shared_key 里可写 ${字段}（当前元素）或 ${..字段}（往上一层），用于嵌套配对
 #                (如 "_body.events[id=${..id}|vlm_flow_id=${..id}].zones[id=${id}].coordinates")
-#                写了不属于该 kind 的键(如 exists 里塞 sub)会打 ⚠️，这些键不生效
+#                写了不属于该 kind 的键(如 exists 里塞 sub)会打 ⚠️ 并计失败，这些键不生效
 #    条件跳过   : 任意 kind 都能加 "when"，条件不成立就整条跳过（ℹ️，不计失败）
 #                {"shared_key": "_query_all.event_type_ids.0", "eq": "other"}   请求侧取值 == 常量
 #                {"shared_key": "_query_all.event_type_ids.0", "numeric": True} 取值是数字
 #                {"shared_key": "_body.ids", "in": ["a", "b"]}                  取值（或数组每项）在集合内
 #                {"path": "status", "eq": "failed"}                             也可用响应字段做条件
 #                可组合，全部成立才算成立；加 "loose": True 同样放宽「数字 ↔ 数字字符串」
-#                取不到条件（shared 没写入等）打 ⚠️ 并跳过，不会误判成 ❌
+#                条件写错 / 取不到条件(shared 没写入等)打 ⚠️ 跳过并计失败(这条没在检查，不能算通过)
+#   配置有误   : kind 不认识、缺必填键(fields/value/sub/field)、塞了不支持的键、when 条件取不到
+#                → 打 ⚠️ 并计失败，汇总里能看出「失败项」不为 0
+#   汇总行     : 失败项为 0 才打 ✅，否则打 ❌；末尾带引擎版本(引擎 v2026.12.01)，贴日志时能看出跑的是哪一版
 # ==============================================================
 
 from reqable import *
@@ -99,6 +103,9 @@ import datetime as _dt
 import json
 import re
 from urllib.parse import unquote
+
+# 引擎版本：三份副本（工作区 / 线上 / 仓库）靠它核对；每次汇总行都会打印
+CORE_VERSION = "2026.12.01"
 
 # 期望的响应码；规则脚本里写 EXPECTED_CODE = 201 即可覆盖
 EXPECTED_CODE = 200
@@ -465,33 +472,45 @@ def _when_ok(spec, ctx, r, stack):
     return ok, f"{where} = {shown}"
 
 
+def _cfg_err(desc, msg):
+    """配置写错：打 ⚠️ 并计 1 个失败。没真正检查的条目不能算通过，否则清单写错时「失败项: 0」。"""
+    print(f"⚠️ {desc}: {msg}（配置有误，计失败）")
+    return 1
+
+
 def _run_check(r, c, ctx=None, stack=None):
     """执行单条检查并打印，返回本条贡献的失败数(0 或 >=1)。可被 for_each 递归调用。
     ctx 供 shared_* 读取 context.shared；stack 是上层元素列表（最近的在前面），
     用于 ${..字段} 往上一层取值。不传 ctx 时 shared 相关项自动跳过（兼容旧调用）。
     """
-    kind = c["kind"]
+    kind = c.get("kind")
+    if kind not in _KIND_KEYS:                     # 不认识的 kind：只报一次，不再叠加「多余的键」
+        return _cfg_err(c.get("desc", "?"), f"未知检查类型 {kind!r}")
+    # 写了不属于该 kind 的键（比如 exists 里塞 sub）会被忽略 → 这条没在检查你以为的内容，计失败
+    extra = [k for k in c if k not in _COMMON_KEYS and k not in _KIND_KEYS[kind]]
+    if extra:
+        print(f"⚠️ {c.get('desc')}: kind={kind} 不支持 {extra}，这些键被忽略（配置有误，计失败）")
+        return _run_check_kind(r, c, ctx, stack) + 1
+    return _run_check_kind(r, c, ctx, stack)
+
+
+def _run_check_kind(r, c, ctx=None, stack=None):
+    kind = c.get("kind")
     stack = stack or []
 
     # 条件守卫：when 不成立就整条跳过（ℹ️，不计失败），用于「同一份清单覆盖多种请求参数」
     if c.get("when") is not None:
         ok, why = _when_ok(c["when"], ctx, r, stack)
-        if ok is None:
-            print(f"⚠️ {c['desc']}: {why}，本条跳过（没在检查）")
-            return 0
+        if ok is None:                             # when 写错 / 条件取不到：这条同样没在检查，计失败
+            print(f"⚠️ {c['desc']}: {why}，本条跳过（没在检查，计失败）")
+            return 1
         if not ok:
             print(f"ℹ️ {c['desc']}: when 条件不成立（{why}），跳过")
             return 0
 
-    # 写了不属于该 kind 的键（比如 exists 里塞 sub）会被静默忽略 → 这条等于没检查，先提示出来
-    extra = [k for k in c if k not in _COMMON_KEYS and k not in _KIND_KEYS.get(kind, set())]
-    if extra:
-        print(f"⚠️ {c['desc']}: kind={kind} 不支持 {extra}，这些键被忽略（这条可能没在检查你以为的内容）")
-
     if kind == "top_fields":
         if "fields" not in c:
-            print(f"⚠️ {c['desc']}: top_fields 缺少 fields，跳过")
-            return 0
+            return _cfg_err(c['desc'], "top_fields 缺少 fields")
         target = r
         if c.get("path"):                       # 指定了 path：先定位到那个子对象
             exists, target = _get_value(r, c)
@@ -537,12 +556,10 @@ def _run_check(r, c, ctx=None, stack=None):
     elif kind == "in_list":
         allow = c.get("value")
         if not isinstance(allow, list):
-            print(f"⚠️ {c['desc']}: in_list 的 value 要写列表（如 [\"a\", \"b\"]），"
-                  f"实际是 {type(allow).__name__}；单个值请用 eq，跳过")
-            return 0
+            return _cfg_err(c['desc'], "in_list 的 value 要写列表（如 [\"a\", \"b\"]），"
+                            f"实际是 {type(allow).__name__}；单个值请用 eq")
         if not allow:
-            print(f"⚠️ {c['desc']}: in_list 的 value 是空列表，没有可接受的值，跳过（配置有误）")
-            return 0
+            return _cfg_err(c['desc'], "in_list 的 value 是空列表，没有可接受的值")
         exists, actual = _get_value(r, c)
         if not exists:
             if _optional_skip(c, r):
@@ -581,9 +598,8 @@ def _run_check(r, c, ctx=None, stack=None):
     elif kind == "not_in_list":
         deny = c.get("value")
         if not isinstance(deny, list):
-            print(f"⚠️ {c['desc']}: not_in_list 的 value 要写列表（如 [\"deleted\"]），"
-                  f"实际是 {type(deny).__name__}；单个值也请放进列表，跳过")
-            return 0
+            return _cfg_err(c['desc'], "not_in_list 的 value 要写列表（如 [\"deleted\"]），"
+                            f"实际是 {type(deny).__name__}；单个值也请放进列表")
         if not deny:
             print(f"ℹ️ {c['desc']}: value 是空列表，没有禁止的值（视为通过）")
             return 0
@@ -628,17 +644,18 @@ def _run_check(r, c, ctx=None, stack=None):
     elif kind in _CMP_OPS:
         sym, fn = _CMP_OPS[kind]
         skey = c.get("shared_key")
+        cfg = 0
         if skey:
             if "value" in c:
-                print(f"⚠️ {c['desc']}: {kind} 同时写了 value 和 shared_key，按 shared_key 比较")
+                print(f"⚠️ {c['desc']}: {kind} 同时写了 value 和 shared_key，按 shared_key 比较（配置有误，计失败）")
+                cfg = 1
             sh_exists, want, _skip = _shared_or_skip(c, ctx, skey, r, stack)
             if not sh_exists:
-                return _skip
+                return _skip + cfg
             label = "shared"
         else:
             if "value" not in c:
-                print(f"⚠️ {c['desc']}: {kind} 缺少 value（或改用 shared_key），跳过")
-                return 0
+                return _cfg_err(c['desc'], f"{kind} 缺少 value（或改用 shared_key）")
             want, label = c["value"], "期望"
         exists, actual = _get_value(r, c)
         if not exists:
@@ -667,7 +684,7 @@ def _run_check(r, c, ctx=None, stack=None):
             tag = "（按时间）"
         ok = fn(a_v, w_v)
         print(f"{'✅' if ok else '❌'} {c['desc']}: 实际 {actual!r} {sym} {label} {want!r}{tag} → {'成立' if ok else '不成立'}")
-        return 0 if ok else 1
+        return (0 if ok else 1) + cfg
 
     # ★新增：批量 exists（一次校验多个顶层字段；optional=True 时缺失放行，null_ok 时 null/"" 放行）
     elif kind == "exists" and "fields" in c:
@@ -690,6 +707,8 @@ def _run_check(r, c, ctx=None, stack=None):
 
     elif kind == "exists":
         exists, val = _get_value(r, c)
+        if not exists and _optional_skip(c, r):        # 单字段写法的 optional：字段整体不存在 → ℹ️（与批量写法一致）
+            return 0
         if c.get("null_ok"):
             if exists:
                 if _is_empty(val):
@@ -712,8 +731,7 @@ def _run_check(r, c, ctx=None, stack=None):
         # 与 onRequest 写入的 context.shared 比对（跨进程只能靠 shared 传值）
         skey = c.get("shared_key") or c.get("path") or c.get("key")
         if not skey:
-            print(f"⚠️ {c['desc']}: 缺少 shared_key（shared_eq 需指定 shared 中的字段名）")
-            return 0
+            return _cfg_err(c['desc'], "缺少 shared_key（shared_eq 需指定 shared 中的字段名）")
         sh_exists, want, _skip = _shared_or_skip(c, ctx, skey, r, stack)
         if not sh_exists:
             return _skip
@@ -730,8 +748,7 @@ def _run_check(r, c, ctx=None, stack=None):
         # 响应值【属于】onRequest 写入 context.shared 的列表（列表接口用：返回的每条 id 都在请求的 ids 里）
         skey = c.get("shared_key") or c.get("path") or c.get("key")
         if not skey:
-            print(f"⚠️ {c['desc']}: 缺少 shared_key（shared_in 需指定 shared 中的列表字段名）")
-            return 0
+            return _cfg_err(c['desc'], "缺少 shared_key（shared_in 需指定 shared 中的列表字段名）")
         sh_exists, want, _skip = _shared_or_skip(c, ctx, skey, r, stack)
         if not sh_exists:
             return _skip
@@ -760,8 +777,7 @@ def _run_check(r, c, ctx=None, stack=None):
         # 响应值【不属于】onRequest 写入的排除名单（shared_in 的反面：黑名单里的 id 一个都不能出现）
         skey = c.get("shared_key") or c.get("path") or c.get("key")
         if not skey:
-            print(f"⚠️ {c['desc']}: 缺少 shared_key（shared_not_in 需指定 shared 中的列表字段名）")
-            return 0
+            return _cfg_err(c['desc'], "缺少 shared_key（shared_not_in 需指定 shared 中的列表字段名）")
         sh_exists, want, _skip = _shared_or_skip(c, ctx, skey, r, stack)
         if not sh_exists:
             return _skip
@@ -793,8 +809,7 @@ def _run_check(r, c, ctx=None, stack=None):
         # 响应数组【包含】shared 里的每个值（响应 ⊇ 请求）：服务端会追加默认项时用这条
         skey = c.get("shared_key") or c.get("path") or c.get("key")
         if not skey:
-            print(f"⚠️ {c['desc']}: 缺少 shared_key（shared_contains 需指定 shared 中的列表字段名）")
-            return 0
+            return _cfg_err(c['desc'], "缺少 shared_key（shared_contains 需指定 shared 中的列表字段名）")
         sh_exists, want, _skip = _shared_or_skip(c, ctx, skey, r, stack)
         if not sh_exists:
             return _skip
@@ -821,11 +836,9 @@ def _run_check(r, c, ctx=None, stack=None):
 
     elif kind == "list_field":
         if "field" not in c:
-            print(f"⚠️ {c['desc']}: list_field 需要 field（单个字段名，不是 fields），跳过")
-            return 0
+            return _cfg_err(c['desc'], "list_field 需要 field（单个字段名，不是 fields）")
         if "path" not in c and "key" not in c:
-            print(f"⚠️ {c['desc']}: list_field 需要 path（指向数组），跳过")
-            return 0
+            return _cfg_err(c['desc'], "list_field 需要 path（指向数组）")
         exists, arr = _get_value(r, c)          # 保留 exists，区分“字段缺失”与“值为 null”
         if not exists:
             if "path" in c and _null_ancestor(r, c["path"]):
@@ -875,8 +888,7 @@ def _run_check(r, c, ctx=None, stack=None):
         else:
             subs = c.get("sub") or []
             if not subs:
-                print(f"⚠️ {c['desc']}: for_each 缺少 sub，跳过")
-                return 0
+                return _cfg_err(c['desc'], "for_each 缺少 sub")
             fail = 0
             nested = any(s.get("kind") == "for_each" for s in subs)   # 元素本身是数组时交给内层 for_each
             lab = c.get("label")                                      # 想让输出显示哪个字段（如 id），便于定位
@@ -928,8 +940,7 @@ def _run_check(r, c, ctx=None, stack=None):
             return fail
 
     else:
-        print(f"⚠️ 未知检查类型: {kind}")
-        return 0
+        return _cfg_err(c.get("desc", "?"), f"未知检查类型 {kind!r}")
 
 
 
@@ -947,12 +958,33 @@ def _print_shared(context):
         print(f"shared = {sh!r}")
 
 
+_INT_RE = re.compile(r"-?\d+")
+_FLOAT_RE = re.compile(r"-?\d+\.\d+")
+
+
+def _int(v):
+    """整数串转 int（认负数）：'20' → 20、'-1' → -1。
+    前导 0 的（'007'）可能是编号而不是数量，不转，返回 None。
+    """
+    digits = v.lstrip("-")
+    if _INT_RE.fullmatch(v) and (digits == "0" or not digits.startswith("0")):
+        return int(v)
+    return None
+
+
 def _val(v):
-    """参数值转类型：纯数字→int，逗号分隔且全数字→int 列表，其余原样。"""
+    """参数值转类型：整数→int（含负数），小数→float，逗号分隔且全是整数→int 列表，其余原样。
+    经纬度会带负号 / 小数，不转的话 gte / lte 会判「不同类」❌。
+    """
     parts = v.split(",")
-    if len(parts) > 1 and all(p.isdigit() for p in parts):
-        return [int(p) for p in parts]
-    return int(v) if v.isdigit() and (v == "0" or not v.startswith("0")) else v
+    if len(parts) > 1:
+        nums = [_int(p) for p in parts]
+        if all(n is not None for n in nums):
+            return nums
+    n = _int(v)
+    if n is not None:
+        return n
+    return float(v) if _FLOAT_RE.fullmatch(v) else v
 
 
 def onRequest(context, request):
@@ -1022,11 +1054,18 @@ def onResponse(context, response):
         print(f"❌ JSON 解析失败: {type(e).__name__}: {e}")
         return response
 
+    def _final(fail):
+        """汇总行：失败数为 0 才打 ✅；带上引擎版本，贴日志时能看出跑的是哪一版。"""
+        tag = "✅ Response成功！" if not fail else "❌ Response检查完成！"
+        print(f"{tag}响应码预期是{EXPECTED_CODE}: 实际结果{response.code}，CheckList检查完成，"
+              f"失败项: {fail}（引擎 v{CORE_VERSION}）")
+
     # 兼容三种响应形态：分页(results 数组) / 单对象 / 根节点即数组
     if isinstance(data, dict) and "results" in data:
         results = data["results"]
         if not isinstance(results, list):
-            print("⚠️ results 不是列表")
+            print("⚠️ results 不是列表，一条检查都没跑")
+            _final(1)
             return response
         records = results
         print(f"✅ 请求成功: page={data.get('page')}, total={data.get('total')}, size={data.get('size')}, 返回 {len(records)} 条\n")
@@ -1037,7 +1076,8 @@ def onResponse(context, response):
         records = data                          # 根节点就是数组
         print(f"✅ 请求成功: 根节点为数组，待检查 {len(records)} 条\n")
     else:
-        print("⚠️ 无法识别的响应结构")
+        print("⚠️ 无法识别的响应结构，一条检查都没跑")
+        _final(1)
         return response
 
     fail = 0
@@ -1061,5 +1101,5 @@ def onResponse(context, response):
                 print(f"❌ {c.get('desc', c.get('kind', '?'))}: 检查执行异常 {type(e).__name__}: {e}")
                 fail += 1
         print()
-    print(f"✅ Response成功！响应码预期是{EXPECTED_CODE}: 实际结果{response.code}，CheckList检查完成，失败项: {fail}")
+    _final(fail)
     return response
